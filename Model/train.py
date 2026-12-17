@@ -14,12 +14,12 @@ import random
 import time
 import copy
 from collections import defaultdict
+import json
 from sklearn.model_selection import ShuffleSplit
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.optim.lr_scheduler import StepLR
 import pandas as pd
 
-# Dataset 
 class BrainCTDataset(Dataset):
     def __init__(self, image_paths, mask_paths, augment=False):
         self.image_paths = image_paths
@@ -40,7 +40,6 @@ class BrainCTDataset(Dataset):
 
         return sample
 
-# MODELO ATTENTION UNET
 class conv_block(nn.Module):
     def __init__(self, in_ch, out_ch):
         super(conv_block, self).__init__()
@@ -171,7 +170,6 @@ class UNet_Attention(nn.Module):
 
         return out
 
-# Metricas
 def dice_coeff_loss(pred=None, target=None, smooth = 1.):
     pred = pred.contiguous()
     target = target.contiguous()
@@ -210,9 +208,9 @@ def train_model(model, dataloaders, optimizer, scheduler, num_epochs):
             if p == 'train':
                 for param_group in optimizer.param_groups:
                     print("LR", param_group['lr'])
-                model.train()  # Set model to training mode
+                model.train()
             else:
-                model.eval()   # Set model to evaluate mode
+                model.eval()
             metrics = defaultdict(float)
             epoch_samples = 0
 
@@ -241,7 +239,6 @@ def train_model(model, dataloaders, optimizer, scheduler, num_epochs):
             elif p == 'validate':
                 if scheduler:
                     scheduler.step()
-                    #scheduler.step(epoch_loss)
 
         time_elapsed = time.time() - since
         print('{:.0f}m {:.0f}s'.format(time_elapsed // 60, time_elapsed % 60))
@@ -249,27 +246,51 @@ def train_model(model, dataloaders, optimizer, scheduler, num_epochs):
     model.load_state_dict(best_model_wts)
     return model, loss_dict, dice_coeff_dict, bce_dict
 
-# Directorios con las imágenes y las máscaras
 dataset_path = 'dataset_path'
-train_image_dir = os.path.join(dataset_path, 'path_training_images')
-train_mask_dir = os.path.join(dataset_path, 'path_training_masks')
-image_paths = sorted([os.path.join(train_image_dir, f) for f in os.listdir(train_image_dir)])
-mask_paths = sorted([os.path.join(train_mask_dir, f) for f in os.listdir(train_mask_dir)])
+train_root = os.path.join(dataset_path, 'path_training')
+IMG_SUBDIR, MASK_SUBDIR = 'input', 'mask'
 
-# Validación Cruzada
+device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+def collect(patient_ids, include_aug):
+    imgs, msks = [], []
+    for pid in patient_ids:
+        img_dir = os.path.join(train_root, pid, IMG_SUBDIR)
+        msk_dir = os.path.join(train_root, pid, MASK_SUBDIR)
+        for f in sorted(os.listdir(img_dir)):
+            if not f.endswith('.png'):
+                continue
+            if '_aug' in f and not include_aug:
+                continue
+            if not os.path.exists(os.path.join(msk_dir, f)):
+                continue
+            imgs.append(os.path.join(img_dir, f))
+            msks.append(os.path.join(msk_dir, f))
+    return imgs, msks
+
+patients = sorted(d for d in os.listdir(train_root)
+                  if os.path.isdir(os.path.join(train_root, d)))
+print(f"Pacientes para desarrollo: {len(patients)}")
+
 ss = ShuffleSplit(n_splits=5, test_size=0.1, random_state=42)
+splits_log = []
 fold_metrics = []
 best_dice = -1
 best_model_state = None
 best_fold = -1
 
-for fold, (train_idx, val_idx) in enumerate(ss.split(image_paths)):
+for fold, (tr_p, va_p) in enumerate(ss.split(patients)):
     print(f"\n Fold {fold+1}")
 
-    train_images = [image_paths[i] for i in train_idx]
-    train_masks = [mask_paths[i] for i in train_idx]
-    val_images = [image_paths[i] for i in val_idx]
-    val_masks = [mask_paths[i] for i in val_idx]
+    train_ids = [patients[i] for i in tr_p]
+    val_ids = [patients[i] for i in va_p]
+    assert not set(train_ids) & set(val_ids), "Paciente repetido entre train y valid"
+
+    train_images, train_masks = collect(train_ids, include_aug=True)
+    val_images, val_masks = collect(val_ids, include_aug=False)
+    print(f"  Pacientes train/valid: {len(train_ids)}/{len(val_ids)}")
+    print(f"  Slices train (orig+aug)/valid (orig): {len(train_images)}/{len(val_images)}")
+    splits_log.append({'fold': fold + 1, 'train': train_ids, 'valid': val_ids})
 
     train_dataset = BrainCTDataset(train_images, train_masks, augment=False)
     val_dataset = BrainCTDataset(val_images, val_masks, augment=False)
@@ -285,12 +306,10 @@ for fold, (train_idx, val_idx) in enumerate(ss.split(image_paths)):
 
     model_fold, loss_dict, dice_dict, bce_dict = train_model(model, dataloaders, optimizer, scheduler, num_epochs=60)
 
-    # Extraer la última métrica de validación
     val_dice = dice_dict['validate'][-1]
     val_bce = bce_dict['validate'][-1]
     val_loss = loss_dict['validate'][-1]
 
-    # Guardar métricas de este fold
     fold_metrics.append({
         'fold': fold + 1,
         'dice': val_dice,
@@ -298,20 +317,16 @@ for fold, (train_idx, val_idx) in enumerate(ss.split(image_paths)):
         'loss': val_loss
     })
 
-    # Guardar modelo del fold
     torch.save(model_fold.state_dict(), f"modelo_fold_{fold+1}.pt")
 
-    # Verificar si es el mejor modelo
     if val_dice > best_dice:
         best_dice = val_dice
         best_model_state = model_fold.state_dict()
         best_fold = fold + 1
 
-# Promediar Métricas de Entrenamiento
 torch.save(best_model_state, "mejor_modelo.pt")
 print(f"Mejor modelo: fold {best_fold} con Dice = {best_dice:.4f}")
 
-# Promedio y desviación estándar de métricas
 dice_scores = [m['dice'] for m in fold_metrics]
 bce_scores  = [m['bce'] for m in fold_metrics]
 loss_scores = [m['loss'] for m in fold_metrics]
@@ -323,11 +338,13 @@ std_bce = np.std(bce_scores)
 avg_loss = np.mean(loss_scores)
 std_loss = np.std(loss_scores)
 
-# Crear DataFrame a partir de fold_metrics
 df = pd.DataFrame(fold_metrics)
 promedios = df.mean()
 desviaciones = df.std()
 df.loc['Promedio'] = promedios
 df.loc['Desviación Estándar'] = desviaciones
-# Guardar en CSV
 df.to_csv("metricas_validacion_cruzada.csv", float_format='%.4f')
+
+
+
+
